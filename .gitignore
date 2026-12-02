@@ -1,0 +1,26 @@
+# Byte-compiled files
+__pycache__/
+*.py[cod]
+
+# Local database
+carolits.db
+carolits.db-journal
+carolits.db-wal
+carolits.db-shm
+
+# Environments
+.venv/
+venv/
+env/
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS cruft
+.DS_Store
+Thumbs.db
