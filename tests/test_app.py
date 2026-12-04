@@ -25,7 +25,13 @@ class AppTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.db_file = Path(self.tempdir.name) / "carolits-ui.db"
-        self.env = patch.dict(os.environ, {"CAROLITS_DB": str(self.db_file)})
+        self.env = patch.dict(
+            os.environ,
+            {
+                "CAROLITS_DB": str(self.db_file),
+                "CAROLITS_ALERTS_LIVE": "0",
+            },
+        )
         self.env.start()
         db.init_db()
 
@@ -43,13 +49,13 @@ class EmptyStateTest(AppTestBase):
 
         self.assertFalse(at.exception)
         self.assertEqual(at.title[0].value, "Carolits")
-        self.assertEqual(len(at.tabs), 4)
+        self.assertEqual(len(at.tabs), 6)
         self.assertTrue(at.info)
         self.assertEqual(len(at.echarts_chart), 0)
 
     def test_demo_button_fills_the_dashboard(self) -> None:
         at = self.run_app()
-        at.button[0].click().run()
+        at.button(key="load_demo_data").click().run()
 
         self.assertFalse(at.exception)
         self.assertEqual(len(at.echarts_chart), 5)
@@ -69,7 +75,7 @@ class LogFormTest(AppTestBase):
         at.number_input(key=f"steps_{TODAY_ISO}").set_value(9000)
         at.number_input(key=f"workout_{TODAY_ISO}").set_value(30)
         at.number_input(key=f"hr_{TODAY_ISO}").set_value(61)
-        at.form_submit_button[0].click().run()
+        at.form_submit_button(key="save_log").click().run()
 
         self.assertFalse(at.exception)
         log = db.get_log(TODAY_ISO)
@@ -90,9 +96,8 @@ class SettingsTest(AppTestBase):
         db.upsert_log(TODAY_ISO, {"weight_kg": 70.0})
         at = self.run_app()
 
-        # The log form has seven number inputs; height is the second settings input.
-        at.number_input[8].set_value(170.0)
-        at.form_submit_button[1].click().run()
+        at.number_input(key="profile_height").set_value(170.0)
+        at.form_submit_button(key="save_profile").click().run()
 
         self.assertFalse(at.exception)
         self.assertEqual(db.get_profile()["height_cm"], 170.0)
@@ -124,6 +129,77 @@ class HistoryTest(AppTestBase):
 
         self.assertFalse(at.exception)
         self.assertIsNone(db.get_log(TODAY_ISO))
+
+
+class WatchAndEmergencyTest(AppTestBase):
+    def add_contact(self) -> int:
+        return db.save_contact(
+            {
+                "name": "Ada",
+                "relationship": "Sister",
+                "phone": "+254700000000",
+                "email": "ada@example.com",
+                "priority": 1,
+                "notify_sms": True,
+                "notify_email": True,
+                "active": True,
+            }
+        )
+
+    def test_demo_watch_sync_fills_readings(self) -> None:
+        at = self.run_app()
+
+        at.button(key="demo_sync").click().run()
+
+        self.assertFalse(at.exception)
+        self.assertGreaterEqual(len(db.list_logs()), 7)
+        self.assertIsNotNone(db.get_device("demo"))
+        self.assertTrue(db.list_syncs())
+
+    def test_saving_an_emergency_contact(self) -> None:
+        at = self.run_app()
+
+        at.text_input(key="contact_name_new").set_value("Ada")
+        at.text_input(key="contact_relationship_new").set_value("Sister")
+        at.text_input(key="contact_phone_new").set_value("+254700000000")
+        at.text_input(key="contact_email_new").set_value("ada@example.com")
+        at.form_submit_button(key="save_contact").click().run()
+
+        self.assertFalse(at.exception)
+        contacts = db.list_contacts()
+        self.assertEqual(len(contacts), 1)
+        self.assertEqual(contacts[0]["name"], "Ada")
+        self.assertEqual(contacts[0]["phone"], "+254700000000")
+
+    def test_sos_is_simulated_and_recorded(self) -> None:
+        self.add_contact()
+        at = self.run_app()
+
+        with patch("notifications.send_sms") as sms, patch(
+            "notifications.send_email"
+        ) as email:
+            at.checkbox(key="sos_confirm").check().run()
+            at.button(key="sos_send").click().run()
+
+        self.assertFalse(at.exception)
+        sms.assert_not_called()
+        email.assert_not_called()
+        alerts = db.list_alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["kind"], "sos")
+        self.assertEqual(alerts[0]["status"], "simulated")
+
+    def test_check_in_is_recorded(self) -> None:
+        db.save_profile({**db.get_profile(), "checkin_enabled": 1})
+        at = self.run_app()
+
+        at.text_input(key="checkin_note").set_value("All good")
+        at.button(key="checkin_button").click().run()
+
+        self.assertFalse(at.exception)
+        checkin = db.get_checkin(TODAY_ISO)
+        assert checkin is not None
+        self.assertEqual(checkin["note"], "All good")
 
 
 if __name__ == "__main__":

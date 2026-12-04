@@ -33,6 +33,18 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(profile["goal_sleep_h"], 8.0)
         self.assertEqual(profile["goal_steps"], 8000)
         self.assertIsNone(profile["height_cm"])
+        self.assertEqual(profile["emergency_number"], "112")
+        self.assertEqual(profile["distress_phrase"], "")
+        self.assertEqual(profile["duress_code"], "")
+
+    def test_save_location(self) -> None:
+        db.save_location(-1.2921, 36.8219, 12.0)
+
+        profile = db.get_profile()
+        self.assertAlmostEqual(profile["last_lat"], -1.2921)
+        self.assertAlmostEqual(profile["last_lon"], 36.8219)
+        self.assertEqual(profile["last_location_accuracy"], 12.0)
+        self.assertIsNotNone(profile["last_location_at"])
 
     def test_profile_round_trip(self) -> None:
         db.save_profile(

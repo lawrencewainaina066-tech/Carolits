@@ -8,20 +8,30 @@ Run locally with:
 from __future__ import annotations
 
 import random
-from datetime import date, timedelta
+import time as time_module
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 import pandas as pd
 import streamlit as st
 
+import alerts
 import db
+import fitbit
+import location_component
 import metrics
+import notifications
+import pwa
+import voice_component
+import watch_sync
 
 st.set_page_config(
     page_title="Carolits · Body function monitor",
     page_icon=":material/monitor_heart:",
     layout="wide",
 )
+
+pwa.inject()
 
 SEX_OPTIONS = ["Prefer not to say", "Female", "Male", "Other"]
 
@@ -92,6 +102,118 @@ def _clear_day_widgets(day_iso: str) -> None:
 
 def _flash(message: str) -> None:
     st.session_state["flash"] = message
+
+
+def _query_value(key: str) -> str:
+    """Read one query string value as a plain string."""
+    value = st.query_params.get(key)
+    if isinstance(value, list):
+        return value[0] if value else ""
+    return value or ""
+
+
+def _handle_fitbit_callback() -> None:
+    """Finish a Fitbit OAuth redirect before the page renders."""
+    code = _query_value("code")
+    error = _query_value("error")
+    if error:
+        description = _query_value("error_description") or error
+        _flash(f"Fitbit connection failed: {description}")
+        st.session_state["watch_message"] = {
+            "kind": "error",
+            "text": f"Fitbit connection failed: {description}",
+            "details": [],
+        }
+        st.query_params.clear()
+        st.rerun()
+    if not code:
+        return
+    if st.session_state.get("_fitbit_last_code") == code:
+        return
+
+    st.session_state["_fitbit_last_code"] = code
+    if not fitbit.verify_state(_query_value("state")):
+        message = "The Fitbit connection request expired. Please connect again."
+        st.session_state["watch_message"] = {
+            "kind": "error",
+            "text": message,
+            "details": [],
+        }
+        _flash(message)
+    else:
+        try:
+            fitbit.exchange_code(code)
+        except fitbit.FitbitError as exc:
+            st.session_state["watch_message"] = {
+                "kind": "error",
+                "text": str(exc),
+                "details": [],
+            }
+            _flash(f"Fitbit connection failed: {exc}")
+        else:
+            message = "Fitbit connected. Your next sync is ready."
+            st.session_state["watch_message"] = {
+                "kind": "success",
+                "text": message,
+                "details": [],
+            }
+            _flash(message)
+
+    st.query_params.clear()
+    st.rerun()
+
+
+def _pretty_time(value: str | None) -> str:
+    """Format an ISO timestamp for display, falling back to the raw value."""
+    if not value:
+        return "Never"
+    try:
+        return datetime.fromisoformat(value).strftime("%d %b %Y, %H:%M")
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _queue_message(
+    scope: str,
+    kind: str,
+    text: str,
+    details: list[str] | None = None,
+) -> None:
+    """Store a message that survives the next rerun."""
+    st.session_state[f"{scope}_message"] = {
+        "kind": kind,
+        "text": text,
+        "details": [detail for detail in (details or []) if detail],
+    }
+
+
+def _show_message(scope: str) -> None:
+    """Render and clear a message queued for this section."""
+    message = st.session_state.pop(f"{scope}_message", None)
+    if not message:
+        return
+    renderer = getattr(st, message["kind"], st.info)
+    renderer(message["text"])
+    for detail in message["details"]:
+        st.caption(detail)
+
+
+def _queue_sync_result(scope: str, result: Any) -> None:
+    if result.error:
+        _queue_message(scope, "error", result.error)
+    elif result.days_updated:
+        _queue_message(scope, "success", result.summary, result.warnings)
+    else:
+        _queue_message(scope, "info", result.summary, result.warnings)
+
+
+def _deadline_time(value: Any) -> time:
+    """Turn a stored HH:MM value into a time widget value."""
+    try:
+        hour, minute = str(value or "21:00").split(":", 1)
+        return time(int(hour), int(minute))
+    except (TypeError, ValueError):
+        return time(21, 0)
 
 
 def _seed_demo_data() -> None:
@@ -709,6 +831,7 @@ def _render_log_form(today: date) -> None:
             type="primary",
             icon=":material/save:",
             width="stretch",
+            key="save_log",
         )
 
     if submitted:
@@ -815,14 +938,24 @@ def _render_settings(profile: dict[str, Any]) -> None:
     with st.form("profile_form", border=True):
         st.markdown("**Profile**")
         s1, s2, s3 = st.columns(3)
-        name = s1.text_input("Name", value=profile.get("name") or "")
-        sex = s2.selectbox("Sex", SEX_OPTIONS, index=sex_index)
+        name = s1.text_input(
+            "Name",
+            value=profile.get("name") or "",
+            key="profile_name",
+        )
+        sex = s2.selectbox(
+            "Sex",
+            SEX_OPTIONS,
+            index=sex_index,
+            key="profile_sex",
+        )
         age = s3.number_input(
             "Age",
             min_value=0,
             max_value=120,
             value=int(profile["age"]) if profile.get("age") else 0,
             step=1,
+            key="profile_age",
         )
 
         s4, s5 = st.columns(2)
@@ -834,6 +967,7 @@ def _render_settings(profile: dict[str, Any]) -> None:
             step=0.5,
             format="%.1f",
             help="Used only to calculate BMI.",
+            key="profile_height",
         )
         goal_weight = s5.number_input(
             "Goal weight (kg)",
@@ -844,6 +978,7 @@ def _render_settings(profile: dict[str, Any]) -> None:
             format="%.1f",
             placeholder="e.g. 70.0",
             help="Shows a dashed goal line on the weight chart.",
+            key="profile_goal_weight",
         )
 
         st.markdown("**Daily goals**")
@@ -855,6 +990,7 @@ def _render_settings(profile: dict[str, Any]) -> None:
             value=float(_goal(profile, "goal_calories")),
             step=50.0,
             format="%.0f",
+            key="profile_goal_calories",
         )
         goal_water = s7.number_input(
             "Water (L)",
@@ -863,6 +999,7 @@ def _render_settings(profile: dict[str, Any]) -> None:
             value=float(_goal(profile, "goal_water_l")),
             step=0.1,
             format="%.1f",
+            key="profile_goal_water",
         )
         goal_sleep = s8.number_input(
             "Sleep (h)",
@@ -871,6 +1008,7 @@ def _render_settings(profile: dict[str, Any]) -> None:
             value=float(_goal(profile, "goal_sleep_h")),
             step=0.25,
             format="%.2f",
+            key="profile_goal_sleep",
         )
         goal_steps = s9.number_input(
             "Steps",
@@ -878,6 +1016,7 @@ def _render_settings(profile: dict[str, Any]) -> None:
             max_value=200000,
             value=int(_goal(profile, "goal_steps")),
             step=500,
+            key="profile_goal_steps",
         )
 
         saved = st.form_submit_button(
@@ -885,6 +1024,7 @@ def _render_settings(profile: dict[str, Any]) -> None:
             type="primary",
             icon=":material/save:",
             width="stretch",
+            key="save_profile",
         )
 
     if saved:
@@ -913,26 +1053,956 @@ def _render_settings(profile: dict[str, Any]) -> None:
     with st.expander("Where is my data stored?", icon=":material/database:"):
         st.write(
             "Carolits keeps everything in a local SQLite file named `carolits.db` "
-            "next to the app. Nothing leaves this machine. Download a CSV from the "
-            "History tab whenever you want a backup."
+            "next to the app. Watch connection tokens are stored in the same local "
+            "database. Download a CSV from the History tab whenever you want a backup."
         )
         st.caption(f"Database path: `{db.db_path()}`")
+
+    _render_install_help()
+
+
+# --------------------------------------------------------------------------- #
+# Watch and health data
+# --------------------------------------------------------------------------- #
+def _render_watch_sync(today: date) -> None:
+    _show_message("watch")
+    st.subheader("Watch and health data", icon=":material/watch:")
+    st.caption(
+        "Connect a watch or import an export. Imported readings only fill fields "
+        "that are still empty, so they never overwrite something you typed yourself."
+    )
+
+    fitbit_device = db.get_device("fitbit")
+    fitbit_connected = bool(fitbit_device and fitbit_device.get("access_token"))
+    demo_device = db.get_device("demo")
+
+    cards = st.columns(3, border=True)
+
+    with cards[0]:
+        st.markdown("**:material/watch: Fitbit**")
+        if fitbit_connected:
+            assert fitbit_device is not None
+            st.badge("Connected", color="green")
+            st.caption(f"Last sync: {_pretty_time(fitbit_device.get('last_sync_at'))}")
+            if fitbit_device.get("last_error"):
+                st.caption(f"Last error: {fitbit_device['last_error']}")
+            if st.button(
+                "Sync Fitbit now",
+                key="fitbit_sync",
+                type="primary",
+                icon=":material/sync:",
+                width="stretch",
+            ):
+                with st.spinner("Reading the last 7 days from Fitbit…"):
+                    result = fitbit.sync(7)
+                _queue_sync_result("watch", result)
+                st.rerun()
+            if st.button(
+                "Disconnect Fitbit",
+                key="fitbit_disconnect",
+                icon=":material/link_off:",
+                width="stretch",
+            ):
+                db.delete_device("fitbit")
+                _queue_message("watch", "info", "Fitbit disconnected on this device.")
+                st.rerun()
+        elif fitbit.is_configured():
+            st.badge("Ready to connect", color="blue")
+            st.link_button(
+                "Connect Fitbit",
+                fitbit.authorize_url(fitbit.new_state()),
+                icon=":material/link:",
+                type="primary",
+                width="stretch",
+            )
+            st.caption(f"Redirect URI: `{fitbit.redirect_uri()}`")
+            st.caption(
+                "Fitbit sends steps, sleep, resting heart rate, weight and active minutes."
+            )
+        else:
+            st.badge("Setup needed", color="orange")
+            st.caption("Add a Fitbit developer app to enable cloud sync.")
+            st.code(
+                "CAROLITS_FITBIT_CLIENT_ID=...\n"
+                "CAROLITS_FITBIT_CLIENT_SECRET=...\n"
+                "CAROLITS_BASE_URL=https://your-carolits-host",
+                language="bash",
+            )
+            st.caption(
+                "Register `{base}/` as the redirect URI in the Fitbit developer console."
+            )
+
+    with cards[1]:
+        st.markdown("**:material/favorite: Apple Health**")
+        st.badge("File import", color="blue")
+        st.caption(
+            "Export your health data from the iPhone Health app, then upload "
+            "`export.zip` or `export.xml` with the importer below."
+        )
+        st.caption(
+            "A browser app cannot read HealthKit directly. Apple's export is the "
+            "private, no-account route."
+        )
+
+    with cards[2]:
+        st.markdown("**:material/auto_awesome: Demo watch**")
+        if demo_device:
+            st.badge("Connected", color="green")
+            st.caption(f"Last sync: {_pretty_time(demo_device.get('last_sync_at'))}")
+        else:
+            st.badge("Available", color="blue")
+        st.caption(
+            "Generate a week of plausible readings to explore trends without a watch."
+        )
+        if st.button(
+            "Sync demo watch",
+            key="demo_sync",
+            icon=":material/auto_awesome:",
+            width="stretch",
+        ):
+            result = watch_sync.sync_demo(7, today=today)
+            _queue_sync_result("watch", result)
+            st.rerun()
+
+    st.divider()
+    st.subheader("Import an export", icon=":material/upload_file:")
+    st.caption(
+        "Accepts Apple Health ZIP/XML, or a CSV/JSON table with a date column and "
+        "any of: steps, sleep_h, sleep_minutes, resting_hr, workout_min, weight_kg, "
+        "or weight_lb. Garmin, Samsung, Withings and most exporters can produce this."
+    )
+    uploaded = st.file_uploader(
+        "Choose a watch export",
+        type=["zip", "xml", "csv", "json"],
+        key="watch_file",
+        help="Files are read in memory and the parsed daily readings are stored locally.",
+    )
+    if uploaded is not None:
+        st.caption(f"Selected `{uploaded.name}` · {uploaded.size / 1024:,.1f} KB")
+        if st.button(
+            "Import selected file",
+            key="watch_import",
+            type="primary",
+            icon=":material/upload:",
+        ):
+            result = watch_sync.import_file(uploaded.getvalue(), uploaded.name)
+            _queue_sync_result("watch", result)
+            st.rerun()
+
+    st.divider()
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Recent syncs", icon=":material/history:")
+        syncs = db.list_syncs(limit=12)
+        if syncs:
+            sync_frame = pd.DataFrame(
+                [
+                    {
+                        "When": _pretty_time(row["synced_at"]),
+                        "Source": row["provider"],
+                        "Days updated": row["days_updated"],
+                        "Detail": row["detail"] or "",
+                    }
+                    for row in syncs
+                ]
+            )
+            st.dataframe(sync_frame, hide_index=True, width="stretch")
+        else:
+            st.caption("No syncs or imports yet.")
+
+    with right:
+        st.subheader("Connected devices", icon=":material/devices:")
+        devices = db.list_devices()
+        if devices:
+            device_frame = pd.DataFrame(
+                [
+                    {
+                        "Device": row.get("display_name") or row["provider"].title(),
+                        "Status": row.get("status") or "unknown",
+                        "Last sync": _pretty_time(row.get("last_sync_at")),
+                        "Note": row.get("last_error") or "",
+                    }
+                    for row in devices
+                ]
+            )
+            st.dataframe(device_frame, hide_index=True, width="stretch")
+        else:
+            st.caption("No watch connected yet.")
+
+
+# --------------------------------------------------------------------------- #
+# Emergency contacts and alerts
+# --------------------------------------------------------------------------- #
+def _contact_options(contacts: list[dict[str, Any]]) -> tuple[list[str], dict[str, int]]:
+    options = ["Add a new contact"]
+    mapping: dict[str, int] = {}
+    for contact in contacts:
+        label = f"{contact['name']} · priority {contact['priority']} · #{contact['id']}"
+        options.append(label)
+        mapping[label] = int(contact["id"])
+    return options, mapping
+
+
+def _clear_contact_widgets(suffix: Any) -> None:
+    keys = (
+        f"contact_name_{suffix}",
+        f"contact_relationship_{suffix}",
+        f"contact_phone_{suffix}",
+        f"contact_email_{suffix}",
+        f"contact_priority_{suffix}",
+        f"contact_sms_{suffix}",
+        f"contact_email_notify_{suffix}",
+        f"contact_active_{suffix}",
+    )
+    for key in keys:
+        st.session_state.pop(key, None)
+    st.session_state.pop("contact_choice", None)
+    st.session_state.pop("contact_delete_confirm", None)
+
+
+def _render_contacts() -> None:
+    st.subheader("Emergency contacts", icon=":material/contacts:")
+    st.caption(
+        "Every active contact is messaged on every enabled channel. Order them by "
+        "priority so your first call is clear in the message history."
+    )
+
+    contacts = db.list_contacts()
+    if contacts:
+        contact_frame = pd.DataFrame(
+            [
+                {
+                    "Priority": row["priority"],
+                    "Name": row["name"],
+                    "Relationship": row.get("relationship") or "",
+                    "Phone": row.get("phone") or "",
+                    "Email": row.get("email") or "",
+                    "SMS": "yes" if row.get("notify_sms") else "no",
+                    "Email alerts": "yes" if row.get("notify_email") else "no",
+                    "Active": "yes" if row.get("active") else "no",
+                }
+                for row in contacts
+            ]
+        )
+        st.dataframe(contact_frame, hide_index=True, width="stretch")
+    else:
+        st.info(
+            "No emergency contacts yet. Add at least one person before relying on "
+            "SOS or automatic alerts.",
+            icon=":material/person_add:",
+        )
+
+    options, mapping = _contact_options(contacts)
+    choice = st.selectbox(
+        "Add or edit a contact",
+        options,
+        key="contact_choice",
+        help="Pick an existing contact to edit their details, or add someone new.",
+    )
+    selected = db.get_contact(mapping[choice]) if choice in mapping else None
+    suffix = selected["id"] if selected else "new"
+
+    with st.form("contact_form", border=True):
+        c1, c2 = st.columns(2)
+        name = c1.text_input(
+            "Name",
+            value=selected["name"] if selected else "",
+            key=f"contact_name_{suffix}",
+        )
+        relationship = c2.text_input(
+            "Relationship",
+            value=(selected.get("relationship") or "") if selected else "",
+            placeholder="e.g. Sister, neighbour, GP",
+            key=f"contact_relationship_{suffix}",
+        )
+        c3, c4 = st.columns(2)
+        phone = c3.text_input(
+            "Mobile number",
+            value=(selected.get("phone") or "") if selected else "",
+            placeholder="+254 700 000 000",
+            help="Include the country code for SMS.",
+            key=f"contact_phone_{suffix}",
+        )
+        email = c4.text_input(
+            "Email address",
+            value=(selected.get("email") or "") if selected else "",
+            placeholder="name@example.com",
+            key=f"contact_email_{suffix}",
+        )
+        c5, c6 = st.columns([1, 2])
+        priority = c5.number_input(
+            "Priority",
+            min_value=1,
+            max_value=99,
+            value=int(selected["priority"]) if selected else 1,
+            step=1,
+            help="1 is contacted first in the message ordering.",
+            key=f"contact_priority_{suffix}",
+        )
+        with c6:
+            st.caption("Channels")
+            channel_columns = st.columns(3)
+            notify_sms = channel_columns[0].checkbox(
+                "SMS",
+                value=bool(selected.get("notify_sms", True)) if selected else True,
+                key=f"contact_sms_{suffix}",
+            )
+            notify_email = channel_columns[1].checkbox(
+                "Email",
+                value=bool(selected.get("notify_email", True)) if selected else True,
+                key=f"contact_email_notify_{suffix}",
+            )
+            active = channel_columns[2].checkbox(
+                "Active",
+                value=bool(selected.get("active", True)) if selected else True,
+                key=f"contact_active_{suffix}",
+            )
+
+        submitted = st.form_submit_button(
+            "Save contact",
+            type="primary",
+            icon=":material/save:",
+            width="stretch",
+            key="save_contact",
+        )
+
+    if submitted:
+        try:
+            db.save_contact(
+                {
+                    "id": selected["id"] if selected else None,
+                    "name": name,
+                    "relationship": relationship,
+                    "phone": phone,
+                    "email": email,
+                    "priority": priority,
+                    "notify_sms": notify_sms,
+                    "notify_email": notify_email,
+                    "active": active,
+                }
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            _queue_message(
+                "emergency",
+                "success",
+                "Emergency contact saved.",
+            )
+            _clear_contact_widgets(suffix)
+            st.rerun()
+
+    if selected:
+        st.divider()
+        delete_confirm = st.checkbox(
+            f"Yes, delete {selected['name']} from my emergency contacts",
+            key="contact_delete_confirm",
+        )
+        if st.button(
+            "Delete contact",
+            key="delete_contact",
+            icon=":material/delete:",
+            disabled=not delete_confirm,
+        ):
+            db.delete_contact(int(selected["id"]))
+            _queue_message("emergency", "info", "Emergency contact deleted.")
+            _clear_contact_widgets(suffix)
+            st.rerun()
+
+
+def _render_alert_settings(profile: dict[str, Any], logs: list[dict[str, Any]]) -> None:
+    with st.expander("Alert rules and thresholds", icon=":material/tune:"):
+        st.caption(
+            "Automatic checks only run when monitoring is on. The worker process "
+            "or the manual check button below evaluates the same rules."
+        )
+        with st.form("alert_settings_form", border=True):
+            monitor_enabled = st.toggle(
+                "Enable automated safety checks",
+                value=bool(profile.get("monitor_enabled")),
+                help="Required for missed check-in and out-of-range vitals alerts.",
+                key="alert_monitor_enabled",
+            )
+            checkin_enabled = st.toggle(
+                "Require a daily check-in",
+                value=bool(profile.get("checkin_enabled")),
+                key="alert_checkin_enabled",
+            )
+            c1, c2 = st.columns(2)
+            deadline = c1.time_input(
+                "Check-in deadline",
+                value=_deadline_time(profile.get("checkin_deadline")),
+                key="alert_deadline",
+            )
+            cooldown = c2.number_input(
+                "Repeat-alert cooldown (hours)",
+                min_value=0,
+                max_value=168,
+                value=int(profile.get("alert_cooldown_hours") or 0),
+                step=1,
+                help="0 means no cool-down; deduplication still prevents the same daily alert twice.",
+                key="alert_cooldown",
+            )
+
+            notify_vitals = st.toggle(
+                "Alert on out-of-range resting heart rate or sleep",
+                value=bool(profile.get("notify_vitals")),
+                key="alert_notify_vitals",
+            )
+            c3, c4, c5 = st.columns(3)
+            hr_min = c3.number_input(
+                "Lowest normal resting HR (bpm)",
+                min_value=20,
+                max_value=200,
+                value=int(profile.get("hr_min") or 45),
+                step=1,
+                key="alert_hr_min",
+            )
+            hr_max = c4.number_input(
+                "Highest normal resting HR (bpm)",
+                min_value=20,
+                max_value=250,
+                value=int(profile.get("hr_max") or 110),
+                step=1,
+                key="alert_hr_max",
+            )
+            sleep_min = c5.number_input(
+                "Minimum normal sleep (hours)",
+                min_value=0.0,
+                max_value=24.0,
+                value=float(profile.get("sleep_min_h") or 5.0),
+                step=0.25,
+                format="%.2f",
+                key="alert_sleep_min",
+            )
+            st.markdown("**Voice and distress signal**")
+            distress_phrase = st.text_input(
+                "Distress phrase (spoken)",
+                value=profile.get("distress_phrase") or "",
+                placeholder="e.g. I am in danger, please help",
+                help="Saying this phrase triggers the five-second SOS countdown.",
+                key="alert_distress_phrase",
+            )
+            duress_code = st.text_input(
+                "Duress code (typed)",
+                value=profile.get("duress_code") or "",
+                placeholder="e.g. mango45",
+                help="A secret code you can type when speaking is unsafe. Keep it private.",
+                key="alert_duress_code",
+            )
+            c6, c7 = st.columns(2)
+            emergency_number = c6.text_input(
+                "Local emergency number",
+                value=profile.get("emergency_number") or "112",
+                help="Used for the call button. Carolits does not call it automatically.",
+                key="alert_emergency_number",
+            )
+            share_location = c7.toggle(
+                "Include my location in alerts",
+                value=bool(profile.get("share_location", True)),
+                key="alert_share_location",
+            )
+            emergency_note = st.text_area(
+                "Message included in every alert (optional)",
+                value=profile.get("emergency_note") or "",
+                placeholder="e.g. I live alone. Please call before coming over.",
+                height=80,
+                key="alert_emergency_note",
+            )
+            saved = st.form_submit_button(
+                "Save alert settings",
+                type="primary",
+                icon=":material/save:",
+                width="stretch",
+                key="save_alert_settings",
+            )
+
+        if saved:
+            if hr_min >= hr_max:
+                st.error("The low heart-rate threshold must be below the high threshold.")
+            else:
+                db.save_profile(
+                    {
+                        **profile,
+                        "monitor_enabled": int(monitor_enabled),
+                        "checkin_enabled": int(checkin_enabled),
+                        "checkin_deadline": deadline.strftime("%H:%M"),
+                        "alert_cooldown_hours": int(cooldown),
+                        "notify_vitals": int(notify_vitals),
+                        "hr_min": int(hr_min),
+                        "hr_max": int(hr_max),
+                        "sleep_min_h": float(sleep_min),
+                        "emergency_note": emergency_note.strip(),
+                        "distress_phrase": distress_phrase.strip(),
+                        "duress_code": duress_code.strip(),
+                        "emergency_number": (emergency_number.strip() or "112"),
+                        "share_location": int(share_location),
+                    }
+                )
+                _queue_message("emergency", "success", "Alert settings saved.")
+                st.rerun()
+
+        st.caption(
+            "Run `python worker.py` next to the app for checks while this page is "
+            "closed. A hosted deployment should keep that process alive as a service."
+        )
+        st.code("python worker.py --interval 60", language="bash")
+        if st.button(
+            "Run automated checks now",
+            key="run_alert_checks",
+            icon=":material/play_arrow:",
+        ):
+            results = alerts.evaluate_rules(profile=profile, logs=logs)
+            if results:
+                _queue_message(
+                    "emergency",
+                    "success",
+                    f"Recorded {len(results)} new alert(s). See the alert history below.",
+                )
+            elif not profile.get("monitor_enabled"):
+                _queue_message(
+                    "emergency",
+                    "info",
+                    "Monitoring is off, so no automated alert was evaluated.",
+                )
+            else:
+                _queue_message(
+                    "emergency",
+                    "info",
+                    "No new alert was due. Check-in and vitals are within the rules.",
+                )
+            st.rerun()
+
+
+def _render_alert_history() -> None:
+    st.subheader("Alert history and outbox", icon=":material/history:")
+    items = db.list_alerts(limit=50)
+    if not items:
+        st.info(
+            "No alerts yet. In simulation mode, test messages appear here without "
+            "contacting anyone.",
+            icon=":material/inbox:",
+        )
+        return
+
+    alert_frame = pd.DataFrame(
+        [
+            {
+                "When": _pretty_time(row["created_at"]),
+                "Trigger": row["kind"].replace("_", " "),
+                "Severity": row["severity"],
+                "Status": row["status"],
+                "Channels": row.get("channels") or "",
+                "Recipients": row.get("recipients") or "",
+            }
+            for row in items
+        ]
+    )
+    st.dataframe(alert_frame, hide_index=True, width="stretch")
+
+    labels = {
+        f"#{row['id']} · {row['kind'].replace('_', ' ')} · {_pretty_time(row['created_at'])}": row
+        for row in items
+    }
+    selected_label = st.selectbox(
+        "View the full message",
+        list(labels),
+        key="alert_message_choice",
+    )
+    selected = labels[selected_label]
+    st.code(selected["message"], language="text")
+    if selected.get("error"):
+        st.error(selected["error"], icon=":material/error:")
+
+
+# --------------------------------------------------------------------------- #
+# Voice, distress code and location
+# --------------------------------------------------------------------------- #
+VOICE_PENDING_KEY = "voice_pending"
+VOICE_SENT_KEY = "voice_sent"
+
+
+def _render_location(profile: dict[str, Any]) -> None:
+    st.subheader("My location", icon=":material/location_on:")
+    with st.container(border=True):
+        st.caption(
+            "Share your current location only when you tap the button. It is added "
+            "to SOS and safety messages so your contacts know where to find you. "
+            "Carolits does not track you in the background."
+        )
+        result = location_component.location_input(key="location_share")
+        shared = getattr(result, "location", None)
+        if shared:
+            db.save_location(
+                float(shared["lat"]),
+                float(shared["lon"]),
+                shared.get("accuracy"),
+            )
+            _queue_message("emergency", "success", "Location shared and saved.")
+            st.rerun()
+
+        lat, lon = profile.get("last_lat"), profile.get("last_lon")
+        if lat is None or lon is None:
+            st.caption("No location shared yet.")
+        else:
+            st.caption(
+                f"Last shared {_pretty_time(profile.get('last_location_at'))}: "
+                f"{float(lat):.5f}, {float(lon):.5f}"
+            )
+            st.link_button(
+                "Open in Google Maps",
+                f"https://maps.google.com/?q={float(lat):.6f},{float(lon):.6f}",
+                icon=":material/map:",
+            )
+
+
+def _queue_voice_request(transcript: str) -> None:
+    text = (transcript or "").strip()
+    if not text:
+        return
+    st.session_state[VOICE_PENDING_KEY] = {
+        "transcript": text,
+        "deadline": time_module.time() + 5,
+    }
+    st.session_state.pop(VOICE_SENT_KEY, None)
+
+
+@st.fragment(run_every=1)
+def _voice_countdown(profile: dict[str, Any], logs: list[dict[str, Any]]) -> None:
+    pending = st.session_state.get(VOICE_PENDING_KEY)
+    if not pending:
+        return
+
+    remaining = max(0, int(pending["deadline"] - time_module.time()))
+    if remaining <= 0:
+        if not st.session_state.get(VOICE_SENT_KEY):
+            st.session_state[VOICE_SENT_KEY] = True
+            result = alerts.send_voice_alert(
+                pending["transcript"],
+                profile=profile,
+                logs=logs,
+            )
+            if result is None:
+                _queue_message(
+                    "emergency", "info", "The voice command was not a distress signal."
+                )
+            else:
+                _queue_message(
+                    "emergency",
+                    "success" if result["status"] == "sent" else "warning",
+                    f"Voice alert recorded with status **{result['status']}**.",
+                    [
+                        f"Recipients: {result['recipients']}",
+                        f"Channels: {result['channels']}",
+                        result.get("errors") or "",
+                    ],
+                )
+        st.session_state.pop(VOICE_PENDING_KEY, None)
+        st.rerun()
+
+    st.warning(
+        f"Voice SOS detected: “{pending['transcript']}”. "
+        f"Sending in {remaining} seconds — cancel if this was a mistake.",
+        icon=":material/mic:",
+    )
+    if st.button(
+        "Cancel voice SOS",
+        key="cancel_voice_sos",
+        type="secondary",
+        width="stretch",
+    ):
+        st.session_state.pop(VOICE_PENDING_KEY, None)
+        st.rerun(scope="fragment")
+
+
+def _render_voice(profile: dict[str, Any], logs: list[dict[str, Any]]) -> None:
+    st.subheader("Voice command and distress signal", icon=":material/mic:")
+    with st.container(border=True):
+        st.caption(
+            "Tap the microphone and say your distress phrase, or plain words like "
+            "“I'm in danger”. You get five seconds to cancel. Speech recognition "
+            "is handled by your browser; Carolits only receives the text transcript "
+            "and interprets it locally, without an AI service."
+        )
+        voice = voice_component.voice_input(key="voice_command")
+        transcript = getattr(voice, "transcript", None)
+        if transcript:
+            if alerts.voice_intent(transcript, profile) == "sos":
+                _queue_voice_request(transcript)
+            else:
+                _queue_message(
+                    "emergency",
+                    "info",
+                    f"Heard “{transcript}”, but it was not a distress command.",
+                )
+            st.rerun()
+
+        typed = st.text_input(
+            "Or type your distress code",
+            key="distress_code_typed",
+            help="Set the code in Alert rules and thresholds below.",
+        )
+        if st.button(
+            "Send distress code",
+            key="distress_code_send",
+            icon=":material/key:",
+            disabled=not typed.strip(),
+        ):
+            if alerts.voice_intent(typed, profile) == "sos":
+                _queue_voice_request(typed)
+            else:
+                _queue_message(
+                    "emergency", "warning", "That code does not match your distress signal."
+                )
+            st.rerun()
+
+    _voice_countdown(profile, logs)
+
+
+def _render_emergency(profile: dict[str, Any], logs: list[dict[str, Any]], today: date) -> None:
+    _show_message("emergency")
+    status = notifications.notification_status()
+    contact_count = db.count_active_contacts()
+    checkin = alerts.checkin_state(profile, today=today)
+
+    st.subheader("Emergency and safety checks", icon=":material/emergency:")
+    st.caption(
+        "SOS and automatic alerts use the same contacts, SMS and email settings. "
+        "Nothing is sent until live delivery is enabled."
+    )
+
+    if status["live"]:
+        st.error(
+            "Live delivery is ON. Any SOS, test or due automatic alert will contact "
+            "your real emergency contacts.",
+            icon=":material/campaign:",
+        )
+    else:
+        st.info(
+            "Simulation mode is ON. Alerts are recorded in the local outbox and no "
+            "message leaves this machine. Set `CAROLITS_ALERTS_LIVE=true` only when "
+            "you are ready to contact people.",
+            icon=":material/science:",
+        )
+
+    status_columns = st.columns(4, border=True)
+    status_columns[0].metric("Active contacts", contact_count)
+    status_columns[1].metric("SMS", "Ready" if status["sms_configured"] else "Setup needed")
+    status_columns[2].metric("Email", "Ready" if status["email_configured"] else "Setup needed")
+    status_columns[3].metric("Monitoring", "On" if profile.get("monitor_enabled") else "Off")
+
+    st.divider()
+    emergency_number = (profile.get("emergency_number") or "112").strip() or "112"
+    with st.container(border=True):
+        st.markdown("**Need official help now?**")
+        st.caption(
+            "Carolits cannot contact the police directly. Call your local emergency "
+            "number and tell them your location. Your SOS message already includes "
+            "your last shared location when you have shared one."
+        )
+        st.link_button(
+            f"Call emergency services ({emergency_number})",
+            f"tel:{emergency_number}",
+            icon=":material/call:",
+            type="primary",
+        )
+
+    st.divider()
+    _render_location(profile)
+
+    st.divider()
+    _render_voice(profile, logs)
+
+    st.divider()
+    st.subheader("SOS", icon=":material/sos:")
+    with st.container(border=True):
+        st.markdown("**Send an emergency message now**")
+        st.caption(
+            "This immediately messages every active contact on every enabled channel. "
+            "Use it only when you need help."
+        )
+        sos_note = st.text_input(
+            "What should they know? (optional)",
+            placeholder="e.g. I have fallen and cannot get up.",
+            key="sos_note",
+        )
+        sos_confirm = st.checkbox(
+            "I understand this will contact every active emergency contact.",
+            key="sos_confirm",
+            disabled=not contact_count,
+        )
+        if st.button(
+            "Send SOS now",
+            key="sos_send",
+            type="primary",
+            icon=":material/sos:",
+            width="stretch",
+            disabled=not contact_count or not sos_confirm,
+        ):
+            result = alerts.send_sos(
+                profile=profile,
+                logs=logs,
+                detail=sos_note.strip(),
+            )
+            if result is None:
+                _queue_message(
+                    "emergency",
+                    "warning",
+                    "An identical SOS was already recorded; nothing new was sent.",
+                )
+            else:
+                kind = "success" if result["status"] == "sent" else "warning"
+                _queue_message(
+                    "emergency",
+                    kind,
+                    f"SOS recorded with status **{result['status']}**.",
+                    [
+                        f"Recipients: {result['recipients']}",
+                        f"Channels: {result['channels']}",
+                        result.get("errors") or "",
+                    ],
+                )
+            st.rerun()
+
+        if contact_count:
+            test_confirm = st.checkbox(
+                "Confirm a live test message (only needed when live delivery is on).",
+                key="test_confirm",
+                value=not status["live"],
+                disabled=not status["live"],
+            )
+        else:
+            test_confirm = False
+        if st.button(
+            "Send test alert",
+            key="send_test_alert",
+            icon=":material/outgoing_mail:",
+            disabled=not contact_count or (status["live"] and not test_confirm),
+        ):
+            result = alerts.send_test(profile=profile, logs=logs)
+            if result is None:
+                _queue_message("emergency", "warning", "The test alert was not recorded.")
+            else:
+                _queue_message(
+                    "emergency",
+                    "success" if result["status"] == "sent" else "info",
+                    f"Test alert recorded with status **{result['status']}**.",
+                    [
+                        f"Recipients: {result['recipients']}",
+                        f"Channels: {result['channels']}",
+                        result.get("errors") or "",
+                    ],
+                )
+            st.rerun()
+
+    st.divider()
+    st.subheader("Daily check-in", icon=":material/check_circle:")
+    with st.container(border=True):
+        if not checkin["enabled"]:
+            st.info(
+                "Daily check-in is off. Turn it on in Alert rules and thresholds "
+                "to get a reminder deadline and a missed check-in alert.",
+                icon=":material/schedule:",
+            )
+        else:
+            if checkin["checked_in"]:
+                st.success(
+                    f"Checked in today at {_pretty_time(checkin['checked_in_at'])}.",
+                    icon=":material/check_circle:",
+                )
+            elif checkin["overdue"]:
+                st.warning(
+                    f"The {checkin['deadline']} deadline has passed and there is no "
+                    "check-in today. The worker may already have alerted your contacts.",
+                    icon=":material/schedule:",
+                )
+            else:
+                st.info(
+                    f"Check in by {checkin['deadline']} today. If you miss the "
+                    "deadline, your contacts can be alerted.",
+                    icon=":material/schedule:",
+                )
+
+            checkin_note = st.text_input(
+                "Note for your check-in (optional)",
+                key="checkin_note",
+            )
+            if st.button(
+                "I'm safe — check in",
+                key="checkin_button",
+                type="primary",
+                icon=":material/check_circle:",
+                width="stretch",
+            ):
+                db.record_checkin(today.isoformat(), checkin_note.strip())
+                _queue_message("emergency", "success", "Check-in recorded for today.")
+                st.rerun()
+
+            recent_checkins = db.list_checkins(limit=5)
+            if recent_checkins:
+                st.caption(
+                    "Recent check-ins: "
+                    + " · ".join(
+                        f"{row['day']} {_pretty_time(row['checked_in_at'])}"
+                        for row in recent_checkins
+                    )
+                )
+
+    st.divider()
+    _render_contacts()
+    st.divider()
+    _render_alert_settings(profile, logs)
+    st.divider()
+    _render_alert_history()
+
+
+# --------------------------------------------------------------------------- #
+# Install help
+# --------------------------------------------------------------------------- #
+def _render_install_help() -> None:
+    with st.expander("Install Carolits on your phone or desktop", icon=":material/install_mobile:"):
+        st.markdown(
+            "Carolits is an installable web app. Install it once, then open it from "
+            "your home screen like any other app."
+        )
+        st.markdown(
+            "1. Open the install page in Chrome, Edge or Safari.\n"
+            "2. Choose **Install app** (desktop/Android) or **Add to Home Screen** "
+            "(iPhone/iPad).\n"
+            "3. Launch Carolits from the new icon."
+        )
+        st.link_button(
+            "Open the install page",
+            "/app/static/start.html",
+            icon=":material/open_in_new:",
+            type="primary",
+        )
+        st.caption(
+            "The install shell needs the Carolits server to be running. Keep the "
+            "server and, for background alerts, `worker.py` alive."
+        )
+        st.code(f"{fitbit.base_url()}/app/static/start.html", language="text")
 
 
 # --------------------------------------------------------------------------- #
 # Page
 # --------------------------------------------------------------------------- #
 db.init_db()
+_handle_fitbit_callback()
 profile = db.get_profile()
 logs = db.list_logs()
 frame = _load_frame(logs)
 
 today = date.today()
 streak = metrics.streak([log["day"] for log in logs], today)
+active_contacts = db.count_active_contacts()
+checkin = alerts.checkin_state(profile, today=today)
+notification_state = notifications.notification_status()
 
 st.title("Carolits", icon=":material/monitor_heart:")
 st.caption(
-    "Body function monitor · weight, fuel, hydration, sleep and movement in one calm place."
+    "Body function monitor · weight, fuel, hydration, sleep, movement and a safety "
+    "net for the people who care about you."
 )
 with st.container(horizontal=True):
     st.badge(
@@ -945,15 +2015,53 @@ with st.container(horizontal=True):
         icon=":material/calendar_today:",
         color="blue",
     )
+    if active_contacts:
+        st.badge(
+            f"{active_contacts} emergency contact{'s' if active_contacts != 1 else ''}",
+            icon=":material/contacts:",
+            color="green",
+        )
+    else:
+        st.badge(
+            "No emergency contacts",
+            icon=":material/person_add:",
+            color="orange",
+        )
+    if profile.get("monitor_enabled"):
+        st.badge(
+            "Safety checks on",
+            icon=":material/health_and_safety:",
+            color="green",
+        )
+    else:
+        st.badge(
+            "Safety checks off",
+            icon=":material/health_and_safety:",
+            color="gray",
+        )
+    if notification_state["live"]:
+        st.badge(
+            "Live alerts",
+            icon=":material/campaign:",
+            color="red",
+        )
+    else:
+        st.badge(
+            "Alert simulation",
+            icon=":material/science:",
+            color="blue",
+        )
 
 flash = st.session_state.pop("flash", None)
 if flash:
     st.toast(flash, icon=":material/check_circle:")
 
-dashboard_tab, log_tab, history_tab, settings_tab = st.tabs(
+dashboard_tab, log_tab, watch_tab, emergency_tab, history_tab, settings_tab = st.tabs(
     [
         ":material/dashboard: Dashboard",
         ":material/edit_note: Log a day",
+        ":material/watch: Watch & sync",
+        ":material/emergency: Emergency",
         ":material/history: History",
         ":material/settings: Settings",
     ],
@@ -972,6 +2080,7 @@ with dashboard_tab:
             "Load 14 days of demo data",
             type="primary",
             icon=":material/auto_awesome:",
+            key="load_demo_data",
         ):
             _seed_demo_data()
             _flash("Demo data loaded.")
@@ -983,6 +2092,12 @@ with dashboard_tab:
 with log_tab:
     _render_log_form(today)
 
+with watch_tab:
+    _render_watch_sync(today)
+
+with emergency_tab:
+    _render_emergency(profile, logs, today)
+
 if history_tab.open:
     _render_history(logs, frame, today)
 
@@ -992,5 +2107,5 @@ with settings_tab:
 st.space("large")
 st.caption(
     "Carolits · Body function monitor · Data stays local in `carolits.db`. "
-    "Back it up any time from the History tab."
+    "Watch tokens stay in that file too. Back it up any time from the History tab."
 )

@@ -1,0 +1,35 @@
+{
+  "id": "/app/static/start.html",
+  "name": "Carolits — Body & Safety Monitor",
+  "short_name": "Carolits",
+  "description": "Track weight, calories, water, sleep, steps and workouts, sync a smart watch, and alert your emergency contacts when something looks wrong.",
+  "lang": "en",
+  "start_url": "/app/static/start.html",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0b1220",
+  "theme_color": "#0b1220",
+  "categories": ["health", "medical", "lifestyle"],
+  "icons": [
+    {
+      "src": "/app/static/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/app/static/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/app/static/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
