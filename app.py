@@ -78,6 +78,9 @@ def _load_frame(logs: list[dict[str, Any]]) -> pd.DataFrame:
     if not frame.empty:
         frame["day"] = pd.to_datetime(frame["day"])
         frame = frame.sort_values("day").reset_index(drop=True)
+    # Chart labels are the same for every trend, so format them once here
+    # instead of on each chart render.
+    frame["day_label"] = frame["day"].dt.strftime("%d %b") if not frame.empty else ""
     return frame
 
 
@@ -258,9 +261,7 @@ def _remaining_text(value: float, goal: float, unit: str, decimals: int) -> str:
 
 
 def _trend_source(frame: pd.DataFrame, column: str, limit: int) -> pd.DataFrame:
-    data = frame.dropna(subset=[column]).tail(limit).copy()
-    data["day_label"] = data["day"].dt.strftime("%d %b")
-    return data[["day_label", column]]
+    return frame.dropna(subset=[column]).tail(limit)[["day_label", column]]
 
 
 def _chart_spec(
@@ -892,6 +893,7 @@ def _render_history(logs: list[dict[str, Any]], frame: pd.DataFrame, today: date
 
     csv_ready = frame.sort_values("day", ascending=False).copy()
     csv_ready["day"] = csv_ready["day"].dt.strftime("%Y-%m-%d")
+    csv_ready = csv_ready[[*CSV_COLUMNS]]
     st.download_button(
         "Download CSV",
         data=csv_ready.rename(columns=CSV_COLUMNS).to_csv(index=False).encode("utf-8"),
@@ -2069,7 +2071,7 @@ dashboard_tab, log_tab, watch_tab, emergency_tab, history_tab, settings_tab = st
     on_change="rerun",
 )
 
-with dashboard_tab:
+if dashboard_tab.open:
     if not logs:
         st.info(
             "Welcome to Carolits. Log your first day, or load two weeks of demo "
@@ -2089,20 +2091,25 @@ with dashboard_tab:
     else:
         _render_dashboard(logs, frame, profile, today)
 
-with log_tab:
+if log_tab.open:
     _render_log_form(today)
 
-with watch_tab:
+if watch_tab.open:
     _render_watch_sync(today)
 
-with emergency_tab:
+if emergency_tab.open:
     _render_emergency(profile, logs, today)
 
 if history_tab.open:
     _render_history(logs, frame, today)
 
-with settings_tab:
+if settings_tab.open:
     _render_settings(profile)
+
+# Keep a pending voice SOS alive if the user navigates away from Emergency:
+# the fragment must still tick down (and offer Cancel) on every other tab.
+if not emergency_tab.open and st.session_state.get(VOICE_PENDING_KEY):
+    _voice_countdown(profile, logs)
 
 st.space("large")
 st.caption(

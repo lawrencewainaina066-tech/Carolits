@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,12 @@ from typing import Any, Iterator
 
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = APP_DIR / "carolits.db"
+
+# Schema setup is idempotent but not free. Every query helper calls init_db(),
+# so remember which database files are ready and only migrate them once per
+# process (or again if the file is replaced or deleted).
+_INIT_LOCK = threading.Lock()
+_INITIALIZED: set[Path] = set()
 
 LOG_FIELDS = (
     "weight_kg",
@@ -195,17 +202,22 @@ def _ensure_profile_columns(conn: sqlite3.Connection) -> None:
 
 def init_db() -> None:
     """Create tables, migrate the profile, and seed defaults when missing."""
-    with connect() as conn:
-        conn.executescript(SCHEMA)
-        _ensure_profile_columns(conn)
-        row = conn.execute("SELECT id FROM profile WHERE id = 1").fetchone()
-        if row is None:
-            columns = ", ".join(DEFAULT_PROFILE)
-            placeholders = ", ".join(f":{column}" for column in DEFAULT_PROFILE)
-            conn.execute(
-                f"INSERT INTO profile (id, {columns}) VALUES (1, {placeholders})",
-                DEFAULT_PROFILE,
-            )
+    path = db_path().expanduser().resolve()
+    with _INIT_LOCK:
+        if path in _INITIALIZED and path.exists():
+            return
+        with connect() as conn:
+            conn.executescript(SCHEMA)
+            _ensure_profile_columns(conn)
+            row = conn.execute("SELECT id FROM profile WHERE id = 1").fetchone()
+            if row is None:
+                columns = ", ".join(DEFAULT_PROFILE)
+                placeholders = ", ".join(f":{column}" for column in DEFAULT_PROFILE)
+                conn.execute(
+                    f"INSERT INTO profile (id, {columns}) VALUES (1, {placeholders})",
+                    DEFAULT_PROFILE,
+                )
+        _INITIALIZED.add(path)
 
 
 # --------------------------------------------------------------------------- #

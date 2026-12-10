@@ -20,6 +20,15 @@ APP = Path(__file__).resolve().parents[1] / "app.py"
 TODAY = date.today()
 TODAY_ISO = TODAY.isoformat()
 
+TAB_LABELS = {
+    "dashboard": ":material/dashboard: Dashboard",
+    "log": ":material/edit_note: Log a day",
+    "watch": ":material/watch: Watch & sync",
+    "emergency": ":material/emergency: Emergency",
+    "history": ":material/history: History",
+    "settings": ":material/settings: Settings",
+}
+
 
 class AppTestBase(unittest.TestCase):
     def setUp(self) -> None:
@@ -42,6 +51,11 @@ class AppTestBase(unittest.TestCase):
     def run_app(self) -> AppTest:
         return AppTest.from_file(str(APP), default_timeout=20).run()
 
+    def open_tab(self, at: AppTest, name: str) -> AppTest:
+        """Select one tab. Only the selected tab's body is rendered."""
+        at.session_state["main_tabs"] = TAB_LABELS[name]
+        return at.run()
+
 
 class EmptyStateTest(AppTestBase):
     def test_empty_dashboard_offers_demo_data(self) -> None:
@@ -52,6 +66,13 @@ class EmptyStateTest(AppTestBase):
         self.assertEqual(len(at.tabs), 6)
         self.assertTrue(at.info)
         self.assertEqual(len(at.echarts_chart), 0)
+
+    def test_unselected_tabs_are_not_rendered(self) -> None:
+        at = self.run_app()
+
+        # Other tabs' widgets should not exist until their tab is opened.
+        with self.assertRaises(KeyError):
+            at.button(key="demo_sync")
 
     def test_demo_button_fills_the_dashboard(self) -> None:
         at = self.run_app()
@@ -66,7 +87,7 @@ class EmptyStateTest(AppTestBase):
 
 class LogFormTest(AppTestBase):
     def test_saving_a_day_updates_the_dashboard(self) -> None:
-        at = self.run_app()
+        at = self.open_tab(self.run_app(), "log")
 
         at.number_input(key=f"weight_{TODAY_ISO}").set_value(72.4)
         at.number_input(key=f"calories_{TODAY_ISO}").set_value(2100)
@@ -86,6 +107,7 @@ class LogFormTest(AppTestBase):
         self.assertEqual(log["workout_min"], 30)
         self.assertEqual(log["resting_hr"], 61)
 
+        at = self.open_tab(at, "dashboard")
         self.assertEqual(at.metric[0].value, "72.4 kg")
         self.assertEqual(at.metric[2].value, "2,100 kcal")
         self.assertEqual(len(at.echarts_chart), 5)
@@ -94,21 +116,22 @@ class LogFormTest(AppTestBase):
 class SettingsTest(AppTestBase):
     def test_height_unlocks_bmi(self) -> None:
         db.upsert_log(TODAY_ISO, {"weight_kg": 70.0})
-        at = self.run_app()
+        at = self.open_tab(self.run_app(), "settings")
 
         at.number_input(key="profile_height").set_value(170.0)
         at.form_submit_button(key="save_profile").click().run()
 
         self.assertFalse(at.exception)
         self.assertEqual(db.get_profile()["height_cm"], 170.0)
+
+        at = self.open_tab(at, "dashboard")
         self.assertEqual(at.metric[1].value, "24.2")
 
 
 class HistoryTest(AppTestBase):
     def open_history(self, at: AppTest) -> AppTest:
         """Select the History tab, which renders lazily."""
-        at.session_state["main_tabs"] = ":material/history: History"
-        return at.run()
+        return self.open_tab(at, "history")
 
     def test_history_shows_logged_rows(self) -> None:
         db.upsert_log(TODAY_ISO, {"weight_kg": 70.0, "steps": 8000})
@@ -147,7 +170,7 @@ class WatchAndEmergencyTest(AppTestBase):
         )
 
     def test_demo_watch_sync_fills_readings(self) -> None:
-        at = self.run_app()
+        at = self.open_tab(self.run_app(), "watch")
 
         at.button(key="demo_sync").click().run()
 
@@ -157,7 +180,7 @@ class WatchAndEmergencyTest(AppTestBase):
         self.assertTrue(db.list_syncs())
 
     def test_saving_an_emergency_contact(self) -> None:
-        at = self.run_app()
+        at = self.open_tab(self.run_app(), "emergency")
 
         at.text_input(key="contact_name_new").set_value("Ada")
         at.text_input(key="contact_relationship_new").set_value("Sister")
@@ -173,7 +196,7 @@ class WatchAndEmergencyTest(AppTestBase):
 
     def test_sos_is_simulated_and_recorded(self) -> None:
         self.add_contact()
-        at = self.run_app()
+        at = self.open_tab(self.run_app(), "emergency")
 
         with patch("notifications.send_sms") as sms, patch(
             "notifications.send_email"
@@ -191,7 +214,7 @@ class WatchAndEmergencyTest(AppTestBase):
 
     def test_check_in_is_recorded(self) -> None:
         db.save_profile({**db.get_profile(), "checkin_enabled": 1})
-        at = self.run_app()
+        at = self.open_tab(self.run_app(), "emergency")
 
         at.text_input(key="checkin_note").set_value("All good")
         at.button(key="checkin_button").click().run()
